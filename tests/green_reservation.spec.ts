@@ -4,6 +4,8 @@ import fs from 'fs';
 
 const HOUR_PATTERN = /(07:[45]0|08:[01]0|09:[345]0|10:40)/;
 const MEMBER_IDS = [6944, 7818, 3537];
+const ATTEMPT_TIMEOUT_MS = 5_000;
+const BOOKING_DEADLINE_MS = 120_000;
 const MIN_PLAYERS = 1;
 const MAX_PLAYERS = 4;
 if (MEMBER_IDS.length < MIN_PLAYERS || MEMBER_IDS.length > MAX_PLAYERS) {
@@ -20,9 +22,6 @@ test('test', async ({ page }, testInfo) => {
     await waitUntil8am(page);
     await bookFirstAvailableHour(page);
     await pay(page);
-  } catch (e) {
-    console.log(e)
-    // Do something if this is a timeout.
   } finally {
     const logPath = testInfo.outputPath('console.log');
     fs.writeFileSync(logPath, consoleLogs.join('\n'));
@@ -56,16 +55,29 @@ async function selectDate(page: Page) {
 
 async function bookFirstAvailableHour(page: Page) {
   await selectDate(page);
-  const hoursLocator = page.locator(".hour").filter({ hasText: HOUR_PATTERN });
-  await hoursLocator.first().waitFor({ state: 'visible' });
-  const hourLocators = await hoursLocator.all();
+  const bookingUrl = page.url();
+  const deadline = Date.now() + BOOKING_DEADLINE_MS;
+  const failures: string[] = [];
 
-  for (let i = 0; i < hourLocators.length; i++) {
-    if (i > 0) await selectDate(page);
-    if (await attemptHour(page, hourLocators[i])) return;
+  page.setDefaultTimeout(ATTEMPT_TIMEOUT_MS);
+  try {
+    while (Date.now() < deadline) {
+      const earliest = page.locator(".hour").filter({ hasText: HOUR_PATTERN }).first();
+      try {
+        await earliest.waitFor({ state: 'visible' });
+        if (await attemptHour(page, earliest)) return;
+        failures.push('rejected by club');
+      } catch (e) {
+        failures.push(String(e).split('\n')[0]);
+      }
+      console.log(`Attempt failed (${failures.at(-1)}), reloading availability`);
+      await page.goto(bookingUrl);
+    }
+  } finally {
+    page.setDefaultTimeout(0);
   }
 
-  throw new Error('No available hours found');
+  throw new Error(`No hour booked within ${BOOKING_DEADLINE_MS / 1000}s. Attempts:\n${failures.join('\n')}`);
 }
 
 async function attemptHour(page: Page, hourLocator: Locator): Promise<boolean> {
@@ -86,7 +98,12 @@ async function attemptHour(page: Page, hourLocator: Locator): Promise<boolean> {
   await page.getByText("Confirmar").click();
 
   const errorPanel = page.locator(".confirmReservation > .errorPanel");
-  if (await errorPanel.isVisible()) {
+  const outcome = await Promise.any([
+    page.waitForURL(/eshop\/cart/).then(() => 'booked' as const),
+    errorPanel.waitFor({ state: 'visible' }).then(() => 'rejected' as const),
+  ]);
+
+  if (outcome === 'rejected') {
     console.log(`Error at ${hourValue}: ${await errorPanel.innerText()}`);
     return false;
   }
